@@ -1,0 +1,23 @@
+{
+  "name": "intent-cross-chain-marketplace-backend",
+  "version": "1.0.0",
+  "description": "Backend MVP for Decentralized Intent Solvers for Cross-Chain Swaps",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "ts-node src/server.ts",
+    "test": "ts-node scratch/test_flow.ts"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.12.7",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.5"
+  }
+}
