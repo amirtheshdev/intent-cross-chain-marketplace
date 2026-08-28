@@ -5,7 +5,7 @@
 <title>Intent-Based Cross-Chain Solver Marketplace</title>
 <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
 <script src="https://cdn.tailwindcss.com"></script>
 <style>
   body { background: #0b0f19; }
@@ -18,6 +18,9 @@
 <div id="root"></div>
 
 <script type="text/babel" data-presets="react">
+/** @jsxRuntime classic */
+/** @jsx React.createElement */
+/** @jsxFrag React.Fragment */
 const { useState, useEffect, useRef } = React;
 const API = "";
 
@@ -25,6 +28,17 @@ const CHAINS = ["Ethereum", "Polygon", "Arbitrum"];
 const ASSETS = ["ETH", "USDC"];
 
 const STATUS_STEPS = ["CREATED","BIDDING","SOLVER_ASSIGNED","FULFILLING","VERIFYING","SETTLED"];
+
+function mapBackendStatus(status, bidsCount) {
+  if (status === 'OPEN') return (bidsCount && bidsCount > 0) ? 'BIDDING' : 'CREATED';
+  if (status === 'AUCTION') return 'BIDDING';
+  if (status === 'SELECTED') return 'SOLVER_ASSIGNED';
+  if (status === 'EXECUTING') return 'FULFILLING';
+  if (status === 'VERIFYING') return 'VERIFYING';
+  if (status === 'SETTLED') return 'SETTLED';
+  if (status === 'FAILED') return 'FAILED';
+  return status;
+}
 
 function StatusBar({ status }) {
   const failed = status === "FAILED";
@@ -88,36 +102,335 @@ function App() {
   const [intents, setIntents] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [solvers, setSolvers] = useState({});
-  const pollRef = useRef(null);
+  const [solversList, setSolversList] = useState([]);
+  const [selectedDetail, setSelectedDetail] = useState(null);
+  const [eventLogs, setEventLogs] = useState({});
 
-  const selected = intents.find(i => i.id === selectedId);
+  const pollRef = useRef(null);
+  const transitioningRef = useRef({});
+
+  function addLog(intentId, message) {
+    setEventLogs(prev => {
+      const list = prev[intentId] || [];
+      if (list.some(l => l.message === message)) return prev;
+      return { ...prev, [intentId]: [...list, { t: Date.now(), message }] };
+    });
+  }
+
+  async function refreshSolvers() {
+    try {
+      const res = await fetch(API + "/api/solvers");
+      let list = await res.json();
+      if (!Array.isArray(list) || list.length === 0) {
+        const initRes = await fetch(API + "/api/demo/reset", { method: "POST" });
+        const initData = await initRes.json();
+        list = initData.solvers || [];
+        refreshList();
+      }
+      setSolversList(list);
+      const mapped = {};
+      list.forEach(s => {
+        const base = (s.liquidity && Object.values(s.liquidity)[0]) || 20000;
+        const slashed = (s.failedExecutions || 0) * 5000;
+        const collateral = Math.max(0, (base * 2) - slashed);
+        mapped[s.name] = {
+          collateral,
+          completed: s.successfulExecutions || 0,
+          slashed,
+        };
+      });
+      setSolvers(mapped);
+    } catch (e) {
+      console.error("Error fetching solvers", e);
+    }
+  }
 
   async function refreshList() {
-    const res = await fetch(API + "/api/intents");
-    const data = await res.json();
-    setIntents(data);
+    try {
+      const res = await fetch(API + "/api/intents");
+      const data = await res.json();
+      if (!Array.isArray(data)) return;
+      const mapped = data.map(bi => ({
+        id: bi.id,
+        amount: bi.inputAmount,
+        inputAsset: bi.inputAsset,
+        minimumReceived: bi.minOutputAmount,
+        outputAsset: bi.outputAsset,
+        fromChain: bi.sourceChain,
+        toChain: bi.destinationChain,
+        status: mapBackendStatus(bi.status, bi.selectedBid ? 1 : 0),
+        bids: [],
+        winningBid: null,
+        log: []
+      }));
+      setIntents(mapped);
+      if (!selectedId && mapped.length > 0) {
+        setSelectedId(mapped[0].id);
+      }
+    } catch (e) {
+      console.error("Error refreshing intents list", e);
+    }
   }
-  async function refreshSolvers() {
-    const res = await fetch(API + "/api/solvers");
-    setSolvers(await res.json());
+
+  async function refreshSelectedDetail(idToFetch) {
+    const id = idToFetch || selectedId;
+    if (!id) return;
+    try {
+      const res = await fetch(API + `/api/intents/${id}`);
+      if (res.status === 404) return;
+      const detail = await res.json();
+      setSelectedDetail(detail);
+      orchestrateLifecycle(detail);
+    } catch (e) {
+      console.error("Error fetching intent details", e);
+    }
+  }
+
+  async function orchestrateLifecycle(detail) {
+    if (!detail || !detail.intent) return;
+    const intent = detail.intent;
+    const intentId = intent.id;
+    const status = intent.status;
+    const execution = detail.execution;
+    const execId = execution?.id || "noexec";
+
+    const key = `${intentId}_${status}_${execId}_${execution?.deliveredAmount || 0}`;
+    if (transitioningRef.current[key]) return;
+
+    if (status === "OPEN") {
+      transitioningRef.current[key] = true;
+      try {
+        const eligRes = await fetch(API + `/api/solvers/eligible/${intentId}`);
+        const eligible = await eligRes.json();
+        addLog(intentId, `Discovered ${eligible.length} eligible solvers for swap.`);
+
+        const existingSolverIds = (detail.bids || []).map(b => b.solverId);
+        const toBid = eligible.filter(s => !existingSolverIds.includes(s.id));
+
+        for (let i = 0; i < toBid.length; i++) {
+          const s = toBid[i];
+          const edge = 1 + (0.005 * (i + 1));
+          const outputAmount = Number((intent.minOutputAmount * edge).toFixed(2));
+          const fee = Number((3 + i * 2).toFixed(2));
+          const estimatedTime = 45 + i * 15;
+
+          const bidRes = await fetch(API + "/api/solvers/bid", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              intentId,
+              solverId: s.id,
+              outputAmount,
+              fee,
+              estimatedTime,
+            })
+          });
+          const bid = await bidRes.json();
+          addLog(intentId, `Bid received from ${s.name}: ${bid.outputAmount} ${intent.outputAsset}, ETA ${bid.estimatedTime}s, fee $${bid.fee} (Score: ${bid.score?.toFixed(2)})`);
+        }
+
+        setTimeout(async () => {
+          addLog(intentId, `Running multi-factor auction on competing bids...`);
+          const aucRes = await fetch(API + `/api/solvers/auction/${intentId}`, { method: "POST" });
+          const aucData = await aucRes.json();
+          const winnerSolver = aucData.winner ? (solversList.find(s => s.id === aucData.winner.solverId)?.name || aucData.winner.solverId) : "Unknown";
+          addLog(intentId, `Auction completed. Selected winner: ${winnerSolver} (Winning score: ${aucData.winner?.score?.toFixed(2)}).`);
+          refreshSelectedDetail(intentId);
+          refreshList();
+        }, 1500);
+      } catch (err) {
+        console.error("Discovery/Bid error", err);
+        delete transitioningRef.current[key];
+      }
+    } else if (status === "SELECTED") {
+      transitioningRef.current[key] = true;
+      setTimeout(async () => {
+        try {
+          const startRes = await fetch(API + `/api/executions/${intentId}/start`, { method: "POST" });
+          const exec = await startRes.json();
+          addLog(intentId, `Execution ${exec.id.slice(0, 8)} started. Escrow locked for ${intent.inputAmount} ${intent.inputAsset}.`);
+          refreshSelectedDetail(intentId);
+          refreshList();
+        } catch (err) {
+          console.error("Start execution error", err);
+          delete transitioningRef.current[key];
+        }
+      }, 1500);
+    } else if (status === "EXECUTING" && execution && !execution.outputDelivered) {
+      transitioningRef.current[key] = true;
+      setTimeout(async () => {
+        try {
+          const winningBid = (detail.bids || []).find(b => b.id === intent.selectedBid);
+          const actualDeliveredAmount = Number((winningBid ? winningBid.outputAmount : intent.minOutputAmount).toFixed(2));
+
+          addLog(intentId, `Solver claimed fulfillment: delivering ${actualDeliveredAmount} ${intent.outputAsset} to destination chain.`);
+          await fetch(API + `/api/executions/${execution.id}/fulfill`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actualDeliveredAmount })
+          });
+          refreshSelectedDetail(intentId);
+          refreshList();
+        } catch (err) {
+          console.error("Fulfillment error", err);
+          delete transitioningRef.current[key];
+        }
+      }, 2000);
+    } else if (status === "VERIFYING" && execution) {
+      transitioningRef.current[key] = true;
+      setTimeout(async () => {
+        try {
+          addLog(intentId, `Running protocol verification check on delivered amount...`);
+          const verRes = await fetch(API + `/api/executions/${execution.id}/verify`, { method: "POST" });
+          const verData = await verRes.json();
+          if (verData.verified) {
+            addLog(intentId, `Verification PASSED. Settlement escrow released. Swapped output confirmed.`);
+          } else {
+            addLog(intentId, `Verification FAILED: Delivered amount (${execution.deliveredAmount}) was below minimum required (${intent.minOutputAmount}). Settlement BLOCKED. Solver reputation penalized.`);
+          }
+          refreshSolvers();
+          refreshSelectedDetail(intentId);
+          refreshList();
+        } catch (err) {
+          console.error("Verification error", err);
+          delete transitioningRef.current[key];
+        }
+      }, 1800);
+    } else if (status === "FAILED" && execution) {
+      transitioningRef.current[key] = true;
+      setTimeout(async () => {
+        addLog(intentId, `Triggering reassignment on failed execution...`);
+        triggerReassign(execution.id);
+      }, 2500);
+    }
+  }
+
+  async function triggerReassign(executionId) {
+    if (!executionId) return;
+    try {
+      addLog(selectedId, `Initiating solver reassignment on failed execution...`);
+      const res = await fetch(API + `/api/executions/${executionId}/reassign`, { method: "POST" });
+      const data = await res.json();
+      if (res.status === 200) {
+        addLog(selectedId, `Reassignment successful! Excluded failed solver. Next solver assigned: ${data.newSolver?.name || data.newSolver?.id} (Bid score: ${data.newBid?.score?.toFixed(2)}). Escrow re-locked.`);
+        refreshSolvers();
+        refreshSelectedDetail(selectedId);
+        refreshList();
+      } else {
+        addLog(selectedId, `Reassignment rejected: ${data.error || 'No other eligible solvers/bids available'}`);
+      }
+    } catch (err) {
+      console.error("Reassignment error", err);
+    }
   }
 
   useEffect(() => {
-    refreshList(); refreshSolvers();
-    pollRef.current = setInterval(() => { refreshList(); refreshSolvers(); }, 900);
+    refreshList();
+    refreshSolvers();
+    refreshSelectedDetail();
+    pollRef.current = setInterval(() => {
+      refreshList();
+      refreshSolvers();
+      refreshSelectedDetail();
+    }, 900);
     return () => clearInterval(pollRef.current);
-  }, []);
+  }, [selectedId]);
 
   async function submitIntent(e) {
     e.preventDefault();
-    const res = await fetch(API + "/api/intent", {
-      method: "POST", headers: {"Content-Type":"application/json"},
-      body: JSON.stringify(form)
-    });
-    const data = await res.json();
-    setSelectedId(data.id);
-    refreshList();
+    const payload = {
+      user: "user-demo",
+      sourceChain: form.fromChain,
+      destinationChain: form.toChain,
+      inputAsset: form.inputAsset,
+      inputAmount: Number(form.amount),
+      outputAsset: form.outputAsset,
+      minOutputAmount: Number(form.minimumReceived),
+      deadline: Date.now() + (Number(form.maxTimeSeconds) || 300) * 1000,
+    };
+    try {
+      const res = await fetch(API + "/api/intents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (data.id) {
+        setSelectedId(data.id);
+        addLog(data.id, `Intent registered: ${payload.inputAmount} ${payload.inputAsset} (${payload.sourceChain}) → min ${payload.minOutputAmount} ${payload.outputAsset} (${payload.destinationChain})`);
+        refreshList();
+        refreshSelectedDetail(data.id);
+      }
+    } catch (err) {
+      console.error("Failed to create intent", err);
+    }
   }
+
+  function getAdaptedSelected() {
+    if (!selectedId) return null;
+    const fallback = intents.find(i => i.id === selectedId);
+    if (!selectedDetail || selectedDetail.intent?.id !== selectedId) {
+      return fallback ? { ...fallback, bids: [], winningBid: null, log: eventLogs[selectedId] || [] } : null;
+    }
+    const bi = selectedDetail.intent;
+    const rawBids = selectedDetail.bids || [];
+    const solverDict = {};
+    solversList.forEach(s => { solverDict[s.id] = s; });
+
+    const adaptedBids = rawBids.map(b => {
+      const solver = solverDict[b.solverId];
+      return {
+        id: b.id,
+        solver: solver ? solver.name : b.solverId,
+        outputAmount: b.outputAmount,
+        etaSeconds: b.estimatedTime,
+        feeUsd: b.fee,
+        reliability: solver?.reputation ? solver.reputation / 100 : 0.95,
+        score: typeof b.score === 'number' ? Number(b.score.toFixed(2)) : b.score
+      };
+    });
+
+    const winningRaw = rawBids.find(b => b.id === bi.selectedBid);
+    const winningBid = winningRaw ? {
+      id: winningRaw.id,
+      solver: solverDict[winningRaw.solverId]?.name || winningRaw.solverId,
+      score: winningRaw.score,
+    } : null;
+
+    let currentLogs = eventLogs[bi.id];
+    if (!currentLogs || currentLogs.length === 0) {
+      currentLogs = [
+        { t: bi.createdAt, message: `Intent registered: ${bi.inputAmount} ${bi.inputAsset} (${bi.sourceChain}) → min ${bi.minOutputAmount} ${bi.outputAsset} (${bi.destinationChain})` }
+      ];
+      if (rawBids.length > 0) {
+        currentLogs.push({ t: bi.createdAt + 1000, message: `${rawBids.length} solver bids registered in auction pool.` });
+      }
+      if (winningBid) {
+        currentLogs.push({ t: bi.createdAt + 2000, message: `Auction finalized: ${winningBid.solver} selected as highest scoring solver.` });
+      }
+      if (selectedDetail.execution) {
+        const exec = selectedDetail.execution;
+        currentLogs.push({ t: exec.createdAt, message: `Execution status: ${exec.status}. Escrow funds: ${selectedDetail.settlement?.status || 'LOCKED'}.` });
+      }
+    }
+
+    return {
+      id: bi.id,
+      amount: bi.inputAmount,
+      inputAsset: bi.inputAsset,
+      minimumReceived: bi.minOutputAmount,
+      outputAsset: bi.outputAsset,
+      fromChain: bi.sourceChain,
+      toChain: bi.destinationChain,
+      status: mapBackendStatus(bi.status, rawBids.length),
+      bids: adaptedBids,
+      winningBid,
+      log: currentLogs,
+      execution: selectedDetail.execution,
+    };
+  }
+
+  const selected = getAdaptedSelected();
 
   return (
     <div className="max-w-7xl mx-auto p-6">

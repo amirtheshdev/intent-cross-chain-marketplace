@@ -38,9 +38,9 @@ async function runTests() {
     console.log('Testing POST /api/solvers/auction/demo-intent-123...');
     const auctionRes = await fetch(`${BASE_URL}/api/solvers/auction/demo-intent-123`, { method: 'POST' });
     const auction = await auctionRes.json() as any;
-    console.log('Auction Winner Bid:', auction.winningBid);
+    console.log('Auction Winner Bid:', auction.winner);
     console.log('Intent status post-auction:', auction.intent.status);
-    if (auctionRes.status !== 200 || auction.winningBid.solverId !== 'beta-solver') {
+    if (auctionRes.status !== 200 || auction.winner.solverId !== 'beta-solver') {
       throw new Error('Auction failed or wrong solver won (Expected Beta Solver to win)');
     }
     console.log('✓ Auction logic passed (Beta Solver won with score ~1991.4)\n');
@@ -76,7 +76,7 @@ async function runTests() {
     const verifyRes = await fetch(`${BASE_URL}/api/executions/${executionId1}/verify`, { method: 'POST' });
     const verifyData = await verifyRes.json() as any;
     console.log('Verification Result:', verifyData);
-    if (verifyRes.status !== 200 || !verifyData.verified || verifyData.status !== 'SUCCESS') {
+    if (verifyRes.status !== 200 || !verifyData.verified || verifyData.execution.status !== 'SUCCESS') {
       throw new Error('Verification failed on happy path');
     }
     console.log('✓ Verification passed (reputation updated, settlement released)\n');
@@ -94,7 +94,7 @@ async function runTests() {
     console.log('Triggering auction...');
     const auctionRes2 = await fetch(`${BASE_URL}/api/solvers/auction/demo-intent-123`, { method: 'POST' });
     const auction2 = await auctionRes2.json() as any;
-    console.log('Winner:', auction2.winningBid.solverId);
+    console.log('Winner:', auction2.winner.solverId);
 
     // 10. Start Execution
     console.log('Starting execution...');
@@ -118,7 +118,7 @@ async function runTests() {
     const verifyRes2 = await fetch(`${BASE_URL}/api/executions/${executionId2}/verify`, { method: 'POST' });
     const verifyData2 = await verifyRes2.json() as any;
     console.log('Verification Result (Expected Failed):', verifyData2);
-    if (verifyRes2.status !== 200 || verifyData2.verified !== false || verifyData2.status !== 'FAILED') {
+    if (verifyRes2.status !== 200 || verifyData2.verified !== false || verifyData2.execution.status !== 'FAILED') {
       throw new Error('Verification did not catch malicious solver!');
     }
     console.log('✓ Malicious verification block caught successfully (Beta Solver reputation slashed by -10, settlement BLOCKED)\n');
@@ -128,7 +128,7 @@ async function runTests() {
     const reassignRes = await fetch(`${BASE_URL}/api/executions/${executionId2}/reassign`, { method: 'POST' });
     const reassignData = await reassignRes.json() as any;
     console.log('Reassignment result:', reassignData);
-    if (reassignRes.status !== 200 || reassignData.selectedSolver !== 'alpha-solver') {
+    if (reassignRes.status !== 200 || reassignData.newSolver.id !== 'alpha-solver') {
       throw new Error('Reassignment failed or selected wrong solver (Expected Alpha Solver to be selected next)');
     }
     console.log('✓ Reassignment successful (Intent reassigned to Alpha Solver)\n');
@@ -149,7 +149,7 @@ async function runTests() {
     const verifyRes3 = await fetch(`${BASE_URL}/api/executions/${executionId3}/verify`, { method: 'POST' });
     const verifyData3 = await verifyRes3.json() as any;
     console.log('Final Verification Result:', verifyData3);
-    if (verifyRes3.status !== 200 || !verifyData3.verified || verifyData3.status !== 'SUCCESS') {
+    if (verifyRes3.status !== 200 || !verifyData3.verified || verifyData3.execution.status !== 'SUCCESS') {
       throw new Error('Reassigned execution verification failed');
     }
     console.log('✓ Reassigned execution successfully verified! (Settlement released to Alpha Solver)\n');

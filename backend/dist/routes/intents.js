@@ -51,8 +51,8 @@ router.get('/:id', (req, res) => {
     const bids = db_1.db.getBids().filter(b => b.intentId === intent.id);
     // Get selected solver details
     const selectedSolver = intent.selectedSolver ? db_1.db.solvers.get(intent.selectedSolver) : null;
-    // Get execution details
-    const execution = db_1.db.getExecutions().find(e => e.intentId === intent.id) || null;
+    // Get execution details (latest execution)
+    const execution = db_1.db.getExecutions().filter(e => e.intentId === intent.id).pop() || null;
     // Get settlement state
     const settlement = require('../services/settlement').settlementService.getSettlement(intent.id) || null;
     res.json({
